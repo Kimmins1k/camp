@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>안전관리자 90초</title>
+<meta name="claude:search" content="약 1~2분 동안 즐기는 한국어 안전관리 액션 웹 게임. 공장을 돌아다니며 위험 요소를 찾아 조치하고 전기·기계·화공 전공 미니게임을 한다. 방향키와 스페이스바 또는 터치 버튼으로 조작한다.">
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#0d0d0d;
+    touch-action:none; overscroll-behavior:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
+    font-family:'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR','Nanum Gothic',sans-serif; }
+  body { position:fixed; inset:0; }
+  canvas { position:absolute; display:block; touch-action:none; }
+  .pad { position:absolute; display:none; touch-action:none; -webkit-tap-highlight-color:transparent; }
+  body.touch .pad { display:block; }
+  #dpad { left:max(6px, env(safe-area-inset-left)); bottom:max(6px, env(safe-area-inset-bottom)); }
+  #dpad i { position:absolute; width:33.4%; height:33.4%; background:rgba(40,40,40,.92); box-sizing:border-box;
+    border:3px solid #ffd100; border-radius:10px; color:#ffd100; font-style:normal; font-weight:900;
+    display:flex; align-items:center; justify-content:center; font-size:24px; }
+  #dpad i.on { background:#ffd100; color:#111; }
+  #up { left:33.3%; top:0; } #down { left:33.3%; bottom:0; } #left { left:0; top:33.3%; } #right { right:0; top:33.3%; }
+  #act { right:max(8px, env(safe-area-inset-right)); bottom:max(14px, env(safe-area-inset-bottom)); border-radius:50%;
+    background:#ffd100; color:#111; border:5px solid #111; outline:3px solid #ffd100; box-sizing:border-box;
+    font-weight:900; font-size:26px; align-items:center; justify-content:center; }
+  body.touch #act { display:flex; }
+  #act.on { background:#fff; }
+  #rotate { position:fixed; inset:0; display:none; z-index:10; background:#ffd100; color:#111;
+    align-items:center; justify-content:center; flex-direction:column; font-size:8vw; font-weight:900; text-align:center; }
+  #rotate b { font-size:22vw; line-height:1.2; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="dpad" class="pad"><i id="up">▲</i><i id="left">◀</i><i id="right">▶</i><i id="down">▼</i></div>
+<div id="act" class="pad">조치</div>
+<div id="rotate"><b>↻</b>가로로 돌려주세요</div>
+
+<script>
+'use strict';
+/* ================= 설정값 (여기만 고치면 됩니다) ================= */
+const CFG = {
+  time: { stage1:20, select:10, stage2:25, stage3:20, transition:1.1, hold:0.6 },
+  score: { start:100, miss1:5, mistake2:3, fail2:10, accident3:8 },
+  grade: [ ['S',90], ['A',75], ['B',60], ['C',0] ],
+  speed: 340,                       // 이동 속도 (화면 기준 px/초)
+  // 3단계 위험: [발생 시각, 사고까지 남은 시간]  (발생+남은시간은 stage3 이하로)
+  stage3: [ [0,11], [2,6], [4.5,13], [7,6], [10,9] ],
+};
+/* ================================================================ */
+
+const W = 1280, H = 720;
+const ZOOM = 1.3;                     // 1·3단계 현장의 캐릭터·위험 요소 확대 비율
+function zoomed(x, y, draw) { ctx.save(); ctx.translate(x,y); ctx.scale(ZOOM,ZOOM); ctx.translate(-x,-y); draw(); ctx.restore(); }
+const FIELD = { x0:200, x1:1080, y0:190, y1:665 };   // 캐릭터 이동 범위 (좌우 가장자리는 터치 버튼 자리)
+const YEL = '#ffd100', INK = '#141414', RED = '#ff3b30', GRN = '#2ecc71';
+const FONT = "'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR','Nanum Gothic',sans-serif";
+const MAJORS = {
+  elec: { name:'전기', color:'#2f9bff', sub:'정비 전 전원 차단', title:'전기 안전관리자' },
+  mech: { name:'기계', color:'#ff7a1a', sub:'끼인 물체 제거', title:'기계 안전관리자' },
+  chem: { name:'화공', color:'#b465ff', sub:'가스 누출 대응', title:'화공 안전관리자' },
+};
+const MKEYS = ['elec','mech','chem'];
+const HAZ = {
+  helmet:  { name:'안전모 미착용', done:'안전모 착용 완료' },
+  clutter: { name:'통로 적치물',   done:'통로 정리 완료' },
+  oil:     { name:'바닥 기름',     done:'기름 제거 완료' },
+  rail:    { name:'파손된 난간',   done:'난간 수리 완료' },
+  spark:   { name:'배전반 스파크', done:'전원 차단 완료', major:'elec' },
+  wire:    { name:'벗겨진 전선',   done:'전선 절연 완료', major:'elec' },
+  guard:   { name:'덮개 없는 기계', done:'덮개 설치 완료', major:'mech' },
+  belt:    { name:'풀린 벨트',     done:'정지 후 벨트 교체', major:'mech' },
+  leak:    { name:'배관 누출',     done:'누출 차단 완료', major:'chem' },
+  cylinder:{ name:'넘어진 가스통', done:'가스통 고정 완료', major:'chem' },
+};
+
+/* ---------- 상태 ---------- */
+const S = { scene:'title', next:null, t:0, clock:0, score:CFG.score.start, major:null,
+  p:{ x:640, y:430, face:1, walk:0 }, hz:[], pops:[], fx:[], shake:0, endWait:0,
+  sel:0, btn:0, m:null, transName:'' };
+
+/* ---------- 입력 ---------- */
+const keyHeld = {}, padHeld = {}, pressed = [];
+const DIRS = ['up','down','left','right'];
+const isHeld = k => !!(keyHeld[k] || padHeld[k]);
+const CODE = { ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right', Space:'act' };
+
+addEventListener('keydown', e => {
+  const k = CODE[e.code];
+  if (k) {
+    e.preventDefault();
+    if (e.repeat || keyHeld[k]) return;
+    keyHeld[k] = true; pressed.push(k);
+    return;
+  }
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'Digit1' || e.code === 'Numpad1') jump(1);
+  else if (e.code === 'Digit2' || e.code === 'Numpad2') jump(2);
+  else if (e.code === 'Digit3' || e.code === 'Numpad3') jump(3);
+  else if (e.code === 'KeyR') restartFromSelect();
+});
+addEventListener('keyup', e => { const k = CODE[e.code]; if (k) { e.preventDefault(); keyHeld[k] = false; } });
+
+function releaseAll() {
+  for (const k in keyHeld) keyHeld[k] = false;
+  dpadPointers.clear(); actPointers.clear(); syncPad();
+}
+addEventListener('blur', releaseAll);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+
+/* ---------- 터치 버튼 (동시 터치) ---------- */
+const $ = id => document.getElementById(id);
+const dpad = $('dpad'), actBtn = $('act'), cv = $('cv'), ctx = cv.getContext('2d');
+const dpadPointers = new Map(), actPointers = new Set();
+
+function dirsAt(e) {
+  const r = dpad.getBoundingClientRect();
+  const dx = e.clientX - (r.left + r.width/2), dy = e.clientY - (r.top + r.height/2);
+  if (Math.hypot(dx,dy) < r.width*0.1) return [];
+  const out = [], a = Math.atan2(dy,dx);
+  if (Math.cos(a) > 0.45) out.push('right'); if (Math.cos(a) < -0.45) out.push('left');
+  if (Math.sin(a) > 0.45) out.push('down');  if (Math.sin(a) < -0.45) out.push('up');
+  return out;
+}
+function syncPad() {
+  const now = {};
+  for (const list of dpadPointers.values()) for (const d of list) now[d] = true;
+  now.act = actPointers.size > 0;
+  for (const k of [...DIRS,'act']) {
+    if (now[k] && !padHeld[k]) pressed.push(k);
+    padHeld[k] = !!now[k];
+    (k === 'act' ? actBtn : $(k)).classList.toggle('on', !!now[k]);
+  }
+}
+function bindPad(el, down, move, up) {
+  el.addEventListener('pointerdown', e => { e.preventDefault(); try { el.setPointerCapture(e.pointerId); } catch (_) {} down(e); syncPad(); });
+  el.addEventListener('pointermove', e => { e.preventDefault(); move(e); syncPad(); });
+  for (const t of ['pointerup','pointercancel','lostpointercapture'])
+    el.addEventListener(t, e => { up(e); syncPad(); });
+}
+bindPad(dpad, e => dpadPointers.set(e.pointerId, dirsAt(e)),
+  e => { if (dpadPointers.has(e.pointerId)) dpadPointers.set(e.pointerId, dirsAt(e)); },
+  e => dpadPointers.delete(e.pointerId));
+bindPad(actBtn, e => actPointers.add(e.pointerId), () => {}, e => actPointers.delete(e.pointerId));
+
+/* 터치 기기: 전공 카드와 결과 버튼은 직접 눌러도 선택 */
+cv.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse' || isPortrait()) return;
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * W, y = (e.clientY - r.top) / r.height * H;
+  if (S.scene === 'select' && y > 220 && y < 600) {
+    const i = CARD_X.findIndex(cx => Math.abs(x - cx) < 135);
+    if (i >= 0) { S.sel = i; chooseMajor(); }
+  } else if (S.scene === 'result' && S.t > 0.8 && y > 590 && y < 690) {
+    const i = BTN_X.findIndex(bx => Math.abs(x - bx) < 180);
+    if (i >= 0) { S.btn = i; pressResult(); }
+  }
+});
+for (const t of ['touchstart','touchmove','gesturestart','dblclick','contextmenu','selectstart'])
+  document.addEventListener(t, e => e.preventDefault(), { passive:false });
+
+/* ---------- 화면 크기 ---------- */
+let scale = 1, isTouch = matchMedia('(hover: none) and (pointer: coarse)').matches;
+const isPortrait = () => isTouch && innerHeight > innerWidth;
+function resize() {
+  const vw = innerWidth, vh = innerHeight;
+  document.body.classList.toggle('touch', isTouch);
+  scale = Math.min(vw/W, vh/H);
+  if (isTouch) {
+    const pad = Math.max(112, Math.min(170, vh*0.38));
+    dpad.style.width = dpad.style.height = pad + 'px';
+    actBtn.style.width = actBtn.style.height = pad*0.72 + 'px';
+    // 버튼이 게임 영역(좌우 170px 안쪽)을 가리지 않는 크기로 맞춘다
+    const limit = (vw/2 - pad - 8) / (W/2 - 170);
+    if (limit > 0) scale = Math.min(scale, limit);
+  }
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  cv.style.width = W*scale + 'px'; cv.style.height = H*scale + 'px';
+  cv.style.left = (vw - W*scale)/2 + 'px'; cv.style.top = (vh - H*scale)/2 + 'px';
+  cv.width = Math.round(W*scale*dpr); cv.height = Math.round(H*scale*dpr);
+  $('rotate').style.display = isPortrait() ? 'flex' : 'none';
+  if (isPortrait()) releaseAll();
+}
+addEventListener('resize', resize);
+addEventListener('orientationchange', () => setTimeout(resize, 200));
+addEventListener('touchstart', () => { if (!isTouch) { isTouch = true; resize(); } }, { passive:true });
+
+/* ---------- 진행 ---------- */
+function go(scene) {
+  setup(scene);
+  S.scene = 'trans'; S.next = scene; S.t = 0; pressed.length = 0;
+  S.transName = { title:'안전관리자 90초', s1:'1단계 · 공통 안전', select:'전공 선택',
+    s2: S.major && `2단계 · ${MAJORS[S.major].name} 안전`, s3:'3단계 · 종합 현장', result:'결과' }[scene];
+}
+function setup(scene) {
+  S.pops = []; S.fx = []; S.shake = 0; S.endWait = 0; S.clock = 0;
+  if (scene === 'title') { S.major = null; S.score = CFG.score.start; }
+  if (scene === 's1') { resetPlayer(); spawn(shuffle(['helmet','clutter','oil','rail']).map(t => [t, 0, Infinity])); }
+  if (scene === 'select') { S.sel = 0; S.major = null; }
+  if (scene === 's2') S.m = { step:0, hold:0, holding:false, msg:'', msgT:0, lock:0, spin:1, stopping:false,
+    fan:0, conc:0.85, green:0, done:false, anim:0 };
+  if (scene === 's3') {
+    resetPlayer();
+    const own = shuffle(Object.keys(HAZ).filter(k => HAZ[k].major === S.major));
+    const common = shuffle(['helmet','clutter','oil','rail']).slice(0,3);
+    const types = shuffle([...own, ...common]);
+    spawn(types.map((t,i) => [t, ...CFG.stage3[i]]));
+  }
+  if (scene === 'result') S.btn = 0;
+}
+function jump(n) {
+  S.score = CFG.score.start;
+  if (n === 1) { S.major = null; go('s1'); }
+  else if (n === 2) go(S.major ? 's2' : 'select');
+  else { if (!S.major) S.major = 'elec'; go('s3'); }
+}
+function restartFromSelect() { S.score = CFG.score.start; go('select'); }
+function chooseMajor() { S.major = MKEYS[S.sel]; go('s2'); }
+function pressResult() { if (S.btn === 0) restartFromSelect(); else go('title'); }
+function penalty(n) { S.score = Math.max(0, S.score - n); }
+function resetPlayer() { Object.assign(S.p, { x:640, y:430, face:1, walk:0 }); }
+function shuffle(a) { a = a.slice(); for (let i=a.length-1;i>0;i--) { const j = Math.random()*(i+1)|0; [a[i],a[j]] = [a[j],a[i]]; } return a; }
+function spawn(list) {
+  const slots = [];
+  for (const y of [290, 455, 610]) for (const x of [285, 510, 770, 995])
+    if (!(y === 455 && (x === 510 || x === 770))) slots.push({ x, y });   // 시작 위치 주변은 비움
+  const pick = shuffle(slots);
+  S.hz = list.map(([type, at, dur], i) => ({ type, at, dur, left:dur, state:'wait',
+    x: pick[i].x + (Math.random()*50-25), y: pick[i].y + (Math.random()*24-12), since:0 }));
+}
+
+/* ---------- 갱신 ---------- */
+function update(dt) {
+  S.t += dt;
+  const keys = pressed.splice(0);
+  for (const o of S.pops) o.t += dt; S.pops = S.pops.filter(o => o.t < 1.6);
+  for (const o of S.fx) o.t += dt;  S.fx = S.fx.filter(o => o.t < 1.2);
+  S.shake = Math.max(0, S.shake - dt);
+
+  if (S.scene === 'trans') { if (S.t >= CFG.time.transition) { S.scene = S.next; S.t = 0; } return; }
+  if (S.scene === 'title') { if (keys.includes('act')) go('s1'); return; }
+  if (S.scene === 's1' || S.scene === 's3') return updateField(dt, keys);
+  if (S.scene === 'select') {
+    for (const k of keys) {
+      if (k === 'left') { S.sel = (S.sel+2)%3; }
+      if (k === 'right') { S.sel = (S.sel+1)%3; }
+      if (k === 'act') return chooseMajor();
+    }
+    if (S.t >= CFG.time.select) chooseMajor();
+    return;
+  }
+  if (S.scene === 's2') return updateMini(dt, keys);
+  if (S.scene === 'result') {
+    if (S.t < 0.8) return;
+    for (const k of keys) {
+      if (DIRS.includes(k)) S.btn = 1 - S.btn;
+      if (k === 'act') return pressResult();
+    }
+  }
+}
+
+function nearest() {
+  let best = null, bd = 95;
+  for (const h of S.hz) if (h.state === 'on') {
+    const d = Math.hypot(h.x - S.p.x, h.y - S.p.y);
+    if (d < bd) { bd = d; best = h; }
+  }
+  return best;
+}
+
+function updateField(dt, keys) {
+  const s3 = S.scene === 's3', limit = s3 ? CFG.time.stage3 : CFG.time.stage1;
+  for (const h of S.hz) h.since += dt;
+  if (S.endWait > 0) { S.endWait -= dt; if (S.endWait <= 0) go(s3 ? 'result' : 'select'); return; }
+  S.clock += dt;
+  let dx = isHeld('right') - isHeld('left'), dy = isHeld('down') - isHeld('up');
+  // 아주 짧게 누른 방향키도 한 걸음은 움직인다
+  if (!dx && !dy) for (const k of keys) { if (k==='left') dx=-1; if (k==='right') dx=1; if (k==='up') dy=-1; if (k==='down') dy=1; }
+  if (dx || dy) {
+    const n = Math.hypot(dx,dy);
+    S.p.x = Math.max(FIELD.x0, Math.min(FIELD.x1, S.p.x + dx/n*CFG.speed*dt));
+    S.p.y = Math.max(FIELD.y0, Math.min(FIELD.y1, S.p.y + dy/n*CFG.speed*dt));
+    if (dx) S.p.face = dx;
+    S.p.walk += dt*11;
+  }
+  for (const h of S.hz) {
+    if (h.state === 'wait' && S.clock >= h.at) { h.state = 'on'; h.since = 0; }
+    else if (h.state === 'on' && s3) {
+      h.left -= dt;
+      if (h.left <= 0) {
+        h.state = 'acc'; h.since = 0; penalty(CFG.score.accident3); S.shake = 0.4;
+        S.fx.push({ x:h.x, y:h.y, t:0 });
+        S.pops.push({ x:h.x, y:h.y-60, t:0, text:`사고 발생! -${CFG.score.accident3}`, color:RED });
+      }
+    }
+  }
+  if (keys.includes('act')) {
+    const h = nearest();
+    if (h) { h.state = 'safe'; h.since = 0; S.pops.push({ x:h.x, y:h.y-60, t:0, text:HAZ[h.type].done, color:GRN }); }
+  }
+  const allDone = S.hz.every(h => h.state === 'safe' || h.state === 'acc');
+  if (allDone) S.endWait = 1.1;
+  else if (S.clock >= limit) {
+    if (!s3) {
+      const missed = S.hz.filter(h => h.state === 'on').length;
+      penalty(missed * CFG.score.miss1);
+      S.pops.push({ x:640, y:400, t:0, text:`시간 종료! 놓친 위험 ${missed}개`, color:RED });
+    } else {
+      const open = S.hz.filter(h => h.state === 'on' || h.state === 'wait').length;
+      penalty(open * CFG.score.accident3);
+    }
+    S.endWait = 1.1;
+  }
+}
+
+/* 2단계: 전공별 절차 */
+const STEPS = {
+  elec: [ { text:'▼ 아래 방향키로 차단기 내리기', kind:'down' },
+          { text:'스페이스바로 잠금장치 · 꼬리표 걸기', kind:'tap' },
+          { text:'꾹 눌러 검전기로 전기 없음 확인', kind:'hold' } ],
+  mech: [ { text:'스페이스바로 기계 정지', kind:'tap' },
+          { text:'완전히 멈춘 뒤 스페이스바로 전원 잠그기', kind:'tap' },
+          { text:'꾹 눌러 도구로 끼인 물체 제거', kind:'hold' } ],
+  chem: [ { text:'꾹 눌러 가스 농도 측정', kind:'hold' },
+          { text:'스페이스바로 밸브 잠그기', kind:'tap' },
+          { text:'▲▼ 환기를 조절해 초록 구간 유지', kind:'fan' } ],
+};
+const stepText = t => isTouch ? t.replaceAll('스페이스바로', '조치 버튼으로').replace('아래 방향키로', '아래 버튼으로') : t;
+
+function updateMini(dt, keys) {
+  const m = S.m, mj = S.major;
+  m.anim += dt; m.msgT = Math.max(0, m.msgT - dt); m.lock = Math.max(0, m.lock - dt);
+  if (mj === 'mech' && m.stopping) m.spin = Math.max(0, m.spin - dt/2.2);
+  if (S.endWait > 0) { S.endWait -= dt; if (S.endWait <= 0) go('s3'); return; }
+  S.clock += dt;
+  if (S.clock >= CFG.time.stage2) {
+    penalty(CFG.score.fail2); m.msg = `시간 초과! 절차 미완료 -${CFG.score.fail2}`; m.msgT = 9; S.endWait = 1.2; return;
+  }
+  const step = STEPS[mj][m.step];
+  const mistake = why => {
+    penalty(CFG.score.mistake2); m.msg = `${why}  -${CFG.score.mistake2}`; m.msgT = 2; m.lock = 0.5;
+    m.hold = 0; m.holding = false; S.shake = 0.25;
+  };
+  const advance = () => {
+    m.step++; m.hold = 0; m.holding = false; m.msgT = 0; m.lock = 0.15;
+    S.pops.push({ x:640, y:250, t:0, text:'✔ 좋아요!', color:GRN });
+    if (m.step >= 3) { m.step = 3; m.done = true; S.endWait = 1.2; }
+  };
+
+  if (step.kind === 'fan') {
+    for (const k of keys) {
+      if (k === 'up') m.fan = Math.min(4, m.fan+1);
+      if (k === 'down') m.fan = Math.max(0, m.fan-1);
+      if (k === 'act') { m.msg = '환기 세기는 ▲▼ 로 조절해요'; m.msgT = 1.6; }
+    }
+    const target = [0.88, 0.68, 0.48, 0.24, 0.1][m.fan];
+    m.conc += Math.sign(target - m.conc) * Math.min(Math.abs(target - m.conc), dt*0.22);
+    m.green = m.conc <= 0.32 ? m.green + dt : Math.max(0, m.green - dt*2);
+    if (m.green >= 2) advance();
+    return;
+  }
+  if (m.lock > 0) return;
+  if (step.kind === 'hold') {
+    if (keys.includes('act')) { m.holding = true; m.hold = 0; m.msgT = 0; }
+    if (m.holding) {
+      if (isHeld('act')) { m.hold += dt; if (m.hold >= CFG.time.hold) advance(); }
+      else mistake('너무 짧아요! 게이지가 찰 때까지 꾹 누르세요');
+    }
+    return;
+  }
+  for (const k of keys) {
+    if (step.kind === 'down') {
+      if (k === 'down') return advance();
+      if (k === 'up') return mistake('차단기는 아래로 내려야 전원이 꺼져요');
+      if (k === 'act') return mistake('먼저 차단기를 내려야 해요');
+    } else if (k === 'act') {
+      if (mj === 'mech' && m.step === 0) { m.stopping = true; return advance(); }
+      if (mj === 'mech' && m.step === 1 && m.spin > 0) return mistake('아직 돌고 있어요! 완전히 멈춘 뒤 잠그세요');
+      return advance();
+    }
+  }
+}
+
+/* ---------- 그리기 도구 ---------- */
+function rr(x,y,w,h,r, fill, stroke, lw) {
+  ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x,y,w,h,r) : ctx.rect(x,y,w,h);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 4; ctx.stroke(); }
+}
+function circle(x,y,r,fill,stroke,lw) {
+  ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 4; ctx.stroke(); }
+}
+function line(pts, color, lw) {
+  ctx.beginPath(); pts.forEach(([x,y],i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y));
+  ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
+}
+function poly(pts, fill, stroke, lw) {
+  ctx.beginPath(); pts.forEach(([x,y],i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y)); ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 4; ctx.lineJoin = 'round'; ctx.stroke(); }
+}
+function text(s, x, y, size, color='#fff', align='center', max) {
+  ctx.font = `900 ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color; ctx.fillText(s, x, y, max);
+}
+function outlined(s, x, y, size, color) {
+  ctx.font = `900 ${size}px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.lineWidth = Math.min(size*0.24, 13); ctx.lineJoin = 'round'; ctx.strokeStyle = INK; ctx.strokeText(s,x,y);
+  ctx.fillStyle = color; ctx.fillText(s,x,y);
+}
+function stripes(x,y,w,h) {
+  ctx.save(); ctx.beginPath(); ctx.rect(x,y,w,h); ctx.clip();
+  ctx.fillStyle = YEL; ctx.fillRect(x,y,w,h); ctx.fillStyle = INK;
+  for (let i = -h; i < w+h; i += 40) poly([[x+i,y],[x+i+20,y],[x+i+20-h,y+h],[x+i-h,y+h]], INK);
+  ctx.restore();
+}
+
+/* 사람: (x,y)는 몸 중심 */
+function person(x, y, o) {
+  const step = o.walk ? Math.sin(o.walk)*7 : 0;
+  ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.beginPath(); ctx.ellipse(x, y+40, 26, 9, 0, 0, 7); ctx.fill();
+  line([[x-9,y+18],[x-10,y+36+step*0.6]], '#2c3550', 12);
+  line([[x+9,y+18],[x+10,y+36-step*0.6]], '#2c3550', 12);
+  const body = o.suit || o.shirt || '#5b6b8c';
+  rr(x-20, y-12, 40, 36, 10, body, INK, 3);
+  line([[x-20,y-4],[x-29,y+14-step]], body, 10); line([[x+20,y-4],[x+29,y+14+step]], body, 10);
+  const hand = o.gloves || '#ffcf9f';
+  circle(x-29,y+16-step,6,hand); circle(x+29,y+16+step,6,hand);
+  if (o.vest) {
+    poly([[x-17,y-10],[x-5,y-10],[x-5,y+22],[x-17,y+22]], '#ff8c00');
+    poly([[x+5,y-10],[x+17,y-10],[x+17,y+22],[x+5,y+22]], '#ff8c00');
+    line([[x-17,y+8],[x-5,y+8]], '#fff6a8', 5); line([[x+5,y+8],[x+17,y+8]], '#fff6a8', 5);
+  }
+  circle(x, y-26, 16, '#ffcf9f', INK, 3);
+  const f = (o.face || 1)*3;
+  if (o.mask) {
+    rr(x-13+f, y-32, 26, 11, 5, '#9fe8ff', INK, 3);
+    circle(x+f, y-15, 8, '#555', INK, 3);
+  } else { circle(x-5+f, y-26, 2.6, INK); circle(x+5+f, y-26, 2.6, INK); }
+  if (o.helmet) {
+    ctx.beginPath(); ctx.arc(x, y-32, 19, Math.PI, 0); ctx.closePath();
+    ctx.fillStyle = o.helmet; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.stroke();
+    rr(x-23, y-34, 46, 6, 3, o.helmet, INK, 2); line([[x,y-50],[x,y-37]], INK, 2);
+  } else {
+    ctx.beginPath(); ctx.arc(x, y-30, 16, Math.PI*1.02, -0.06); ctx.closePath(); ctx.fillStyle = '#3a2618'; ctx.fill();
+  }
+}
+function manager(x, y, extra={}) {
+  person(x, y, Object.assign({ vest:true, helmet:'#fff', face:S.p.face }, extra));
+}
+
+/* ---------- 위험 요소 ---------- */
+function gear(x,y,r,a,color) {
+  ctx.save(); ctx.translate(x,y); ctx.rotate(a);
+  for (let i=0;i<8;i++) { ctx.rotate(Math.PI/4); rr(-r*0.18,-r*1.25,r*0.36,r*0.4,3,color,INK,3); }
+  circle(0,0,r,color,INK,4); circle(0,0,r*0.35,'#333',INK,3); line([[0,0],[r*0.8,0]], INK, 4);
+  ctx.restore();
+}
+function bolt(x,y,s,color=YEL) {
+  poly([[x,y-s],[x-s*0.6,y+s*0.15],[x-s*0.05,y+s*0.15],[x-s*0.25,y+s],[x+s*0.6,y-s*0.2],[x+s*0.05,y-s*0.2],[x+s*0.3,y-s]], color, INK, 3);
+}
+
+function drawHazard(h, T) {
+  const { x, y, type } = h, safe = h.state === 'safe', acc = h.state === 'acc';
+  const a = safe ? 0 : T;
+  switch (type) {
+    case 'helmet':
+      person(x, y-4, { shirt:'#8a5cc7', helmet: safe ? YEL : null, face: Math.sin(a*3) > 0 ? 1 : -1, walk: safe ? 0 : a*5 });
+      if (!safe) { ctx.save(); ctx.translate(x+40, y+30); ctx.rotate(Math.sin(a*4)*0.25);
+        ctx.beginPath(); ctx.arc(0,0,15,Math.PI,0); ctx.closePath(); ctx.fillStyle = YEL; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.stroke(); ctx.restore(); }
+      break;
+    case 'clutter': {
+      const box = (bx,by,s,rot) => { ctx.save(); ctx.translate(bx,by); ctx.rotate(rot);
+        rr(-s/2,-s/2,s,s,4,'#c08a4a',INK,3); line([[-s/2,0],[s/2,0]],'#7a5228',4); ctx.restore(); };
+      if (safe) { rr(x-52,y-34,104,70,4,null,GRN,5); box(x-25,y+12,38,0); box(x+17,y+12,38,0); box(x-4,y-22,38,0); }
+      else { box(x-28,y+14,48,-0.3+Math.sin(a*6)*0.03); box(x+28,y+18,42,0.45); box(x+2,y-16,46,0.15+Math.sin(a*7)*0.1); line([[x-55,y+38],[x-15,y+46]],'#999',6); }
+      break; }
+    case 'oil':
+      if (safe) {
+        circle(x,y,40,'rgba(255,255,255,.12)');
+        for (const [dx,dy] of [[-22,-10],[18,8],[2,-24]]) line([[x+dx-9,y+dy],[x+dx+9,y+dy]],'#fff',4), line([[x+dx,y+dy-9],[x+dx,y+dy+9]],'#fff',4);
+      } else {
+        ctx.fillStyle = '#17110a'; ctx.beginPath(); ctx.ellipse(x,y+6,58,34,0.15,0,7); ctx.fill();
+        circle(x-44,y+22,15,'#17110a'); circle(x+46,y-12,12,'#17110a');
+        ctx.strokeStyle = `hsl(${(a*120)%360},80%,65%)`; ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.ellipse(x-6,y,28+Math.sin(a*3)*5,13,0.15,3.3,5.4); ctx.stroke();
+      }
+      break;
+    case 'rail':
+      rr(x-64,y-4,128,44,6,'#222',INK,3); stripes(x-64,y+40,128,8);
+      for (const px of [-60,-20,20,60]) if (safe || px !== 20) line([[x+px,y-34],[x+px,y]], safe ? GRN : YEL, 9);
+      if (safe) { line([[x-60,y-34],[x+60,y-34]], GRN, 9); line([[x-60,y-18],[x+60,y-18]], GRN, 6); }
+      else {
+        line([[x-60,y-34],[x-20,y-34],[x-2,y-20+Math.sin(a*5)*6]], YEL, 9);
+        line([[x+60,y-34],[x+38,y-30],[x+24,y-6+Math.sin(a*5+2)*6]], YEL, 9);
+        line([[x+20,y-2],[x+36,y+22]], YEL, 9);
+      }
+      break;
+    case 'spark':
+      rr(x-38,y-46,76,90,6,'#aab4bd',INK,4);
+      if (safe) { line([[x,y-46],[x,y+44]],INK,3); circle(x+22,y,10,GRN,INK,3); rr(x-27,y-8,20,18,3,RED,INK,3); }
+      else {
+        rr(x-28,y-36,56,70,3,'#333');
+        for (let i=0;i<3;i++) line([[x-20+i*20,y-30],[x-20+i*20,y+20]], ['#e33','#fc0','#39f'][i], 6);
+        for (let i=0;i<3;i++) if (Math.sin(a*17+i*2.3) > -0.2) bolt(x+Math.sin(a*9+i*2)*52, y+Math.cos(a*11+i*3)*36, 17);
+      }
+      break;
+    case 'wire': {
+      ctx.fillStyle = 'rgba(80,160,255,.45)'; if (!safe) { ctx.beginPath(); ctx.ellipse(x,y+14,56,24,0,0,7); ctx.fill(); }
+      const w = safe ? 0 : Math.sin(a*8)*7;
+      line([[x-64,y-22],[x-30,y+12],[x-10,y+w]], INK, 12);
+      line([[x+64,y+28],[x+34,y-6],[x+10,y-w]], INK, 12);
+      if (safe) { line([[x-10,y],[x+10,y]], INK, 12); rr(x-16,y-9,32,18,4,GRN,INK,3); }
+      else { line([[x-10,y+w],[x-2,y+w-3]], '#ff9a3c', 6); line([[x+10,y-w],[x+2,y-w+3]], '#ff9a3c', 6);
+        if (Math.sin(a*21) > -0.3) bolt(x, y-6, 24, '#fff36b'); }
+      break; }
+    case 'guard':
+      rr(x-56,y-30,112,70,8,'#6d7a86',INK,4);
+      gear(x-20,y+4,23,a*6,'#c9ced3'); gear(x+28,y-2,18,-a*7.6,'#c9ced3');
+      if (safe) { rr(x-50,y-28,100,62,6,'rgba(46,204,113,.85)',INK,4); for (let i=-30;i<=30;i+=20) line([[x+i,y-20],[x+i,y+26]],'#146c39',5); }
+      break;
+    case 'belt': {
+      rr(x-64,y-16,128,42,21,'#444',INK,4); gear(x-44,y+5,15,a*7,'#c9ced3'); gear(x+44,y+5,15,a*7,'#c9ced3');
+      if (safe) line([[x-44,y-13],[x+44,y-13]], GRN, 8);
+      else { line([[x-44,y-13],[x-18,y-22-Math.abs(Math.sin(a*9))*16],[x+2,y-8],[x+26,y-44+Math.sin(a*13)*14]], INK, 8);
+        for (let i=0;i<3;i++) line([[x+44+i*9,y-30-i*5],[x+58+i*9,y-42-i*5]], '#fff', 4); }
+      break; }
+    case 'leak':
+      rr(x-64,y+4,128,26,6,'#8e9aa6',INK,4); rr(x-14,y-2,28,38,4,'#6c7782',INK,3);
+      line([[x,y],[x,y-14]],'#555',7); circle(x,y-20,13,null,safe?GRN:RED,6);
+      if (!safe) for (let i=0;i<7;i++) { const k = (a*1.4+i/7)%1;
+        circle(x+20+k*44+Math.sin(i*5)*8, y-4-k*52, 6+k*15, `rgba(170,240,80,${0.85*(1-k)})`); }
+      break;
+    case 'cylinder': {
+      ctx.save(); ctx.translate(x,y+6); ctx.rotate(safe ? 0 : Math.PI/2 + Math.sin(a*6)*0.14);
+      rr(-19,-40,38,80,14,'#d9dee3',INK,4); rr(-19,-18,38,18,0,'#b465ff',INK,3); rr(-8,-52,16,14,3,'#555',INK,3); ctx.restore();
+      if (safe) { line([[x-30,y+2],[x+30,y+2]], GRN, 7); line([[x-30,y+28],[x+30,y+28]], GRN, 7); }
+      else for (let i=0;i<4;i++) { const k = (a*1.6+i/4)%1; circle(x-52-k*26, y+6-k*24+i*3, 5+k*9, `rgba(255,255,255,${0.8*(1-k)})`); }
+      break; }
+  }
+  if (acc) { // 사고 흔적: 그을음과 연기
+    circle(x, y, 46, 'rgba(0,0,0,.55)');
+    for (let i=0;i<4;i++) { const k = (T*0.5+i/4)%1; circle(x-24+i*16+Math.sin(T*2+i)*6, y-10-k*50, 9+k*14, `rgba(150,150,150,${0.7*(1-k)})`); }
+    line([[x-20,y-20],[x+20,y+20]], RED, 10); line([[x+20,y-20],[x-20,y+20]], RED, 10);
+  }
+}
+
+/* 위험마다 다른 아이콘이 든 경고표지 */
+function warnSign(type, x, y, hot) {
+  poly([[x,y-24],[x+28,y+22],[x-28,y+22]], hot ? RED : YEL, INK, 5);
+  const c = hot ? '#fff' : INK;
+  if (type === 'helmet') { ctx.beginPath(); ctx.arc(x,y+12,11,Math.PI,0); ctx.fillStyle = c; ctx.fill(); rr(x-15,y+11,30,5,2,c); }
+  else if (type === 'clutter') { rr(x-12,y+4,11,12,1,c); rr(x+1,y+4,11,12,1,c); rr(x-5,y-8,11,11,1,c); }
+  else if (type === 'oil') { poly([[x,y-9],[x+8,y+8],[x-8,y+8]], c); circle(x,y+9,8,c); }
+  else if (type === 'rail') { line([[x-13,y+1],[x-2,y+1]],c,4); line([[x+4,y+6],[x+13,y+1]],c,4); line([[x-10,y+1],[x-10,y+16]],c,4); line([[x+10,y+3],[x+10,y+16]],c,4); }
+  else if (HAZ[type].major === 'elec') bolt(x, y+4, 15, c);
+  else if (HAZ[type].major === 'mech') { circle(x,y+6,9,null,c,5); for (let i=0;i<8;i++) { const a=i*Math.PI/4; line([[x+Math.cos(a)*10,y+6+Math.sin(a)*10],[x+Math.cos(a)*14,y+6+Math.sin(a)*14]],c,4); } }
+  else { circle(x-7,y+8,7,c); circle(x+6,y+9,8,c); circle(x,y,8,c); }
+}
+
+/* ---------- 장면 ---------- */
+function floor() {
+  ctx.fillStyle = '#596069'; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle = 'rgba(255,255,255,.07)'; ctx.lineWidth = 2;
+  for (let x=170;x<=1110;x+=94) line([[x,110],[x,720]], 'rgba(255,255,255,.07)', 2);
+  for (let y=110;y<720;y+=94) line([[170,y],[1110,y]], 'rgba(255,255,255,.07)', 2);
+  ctx.setLineDash([26,18]); ctx.strokeStyle = 'rgba(255,209,0,.55)'; ctx.lineWidth = 7;
+  ctx.strokeRect(230,372,820,160); ctx.setLineDash([]);
+  // 좌우 설비 (장식)
+  for (const sx of [0,1110]) {
+    ctx.fillStyle = '#2c3036'; ctx.fillRect(sx,100,170,620);
+    stripes(sx ? 1110 : 154, 100, 16, 620);
+    for (const y of [330,470]) { rr(sx+30,y,110,100,10,'#454c55',INK,4); gear(sx+85,y+50,24,0.3,'#5e6670'); }
+  }
+}
+
+function drawField() {
+  const s3 = S.scene === 's3' || S.next === 's3', T = performance.now()/1000;
+  floor();
+  const near = S.scene === 'trans' ? null : nearest();
+  const list = S.hz.filter(h => h.state !== 'wait').sort((a,b) => a.y - b.y);
+  if (near) { const k = 1+Math.sin(T*10)*0.06; circle(near.x, near.y+4, 90*k, 'rgba(255,255,255,.18)', '#fff', 7); }
+  let drawn = false;
+  const me = () => { zoomed(S.p.x, S.p.y, () => manager(S.p.x, S.p.y, { walk: (DIRS.some(isHeld)) ? S.p.walk : 0 })); drawn = true; };
+  for (const h of list) { if (!drawn && h.y > S.p.y) me(); zoomed(h.x, h.y, () => drawHazard(h, T)); }
+  if (!drawn) me();
+  for (const h of list) {
+    if (h.state === 'on') {
+      const ratio = s3 ? Math.max(0, h.left/h.dur) : 1, hot = s3 && h.left < 3.5;
+      const bob = Math.sin(T*(hot ? 14 : 5) + h.x)*(hot ? 7 : 4);
+      zoomed(h.x, h.y-100, () => warnSign(h.type, h.x, h.y-100+bob, hot && Math.sin(T*14) > 0));
+      if (s3) {
+        rr(h.x-64, h.y+64, 128, 22, 9, INK);
+        rr(h.x-60, h.y+68, 120*ratio, 14, 6, hot ? RED : ratio > 0.55 ? GRN : YEL);
+        outlined(Math.ceil(h.left)+'초', h.x+66, h.y-86, 38, hot ? RED : '#fff');
+      }
+    } else if (h.state === 'safe') {
+      circle(h.x+52, h.y-62, 20, GRN, INK, 4); line([[h.x+43,h.y-62],[h.x+50,h.y-55],[h.x+62,h.y-69]], '#fff', 6);
+    }
+  }
+  for (const f of S.fx) for (let i=0;i<12;i++) {
+    const a = i*Math.PI/6, r = 20+f.t*110;
+    circle(f.x+Math.cos(a)*r, f.y+Math.sin(a)*r, Math.max(0,16-f.t*13), i%2 ? '#ff9a1f' : YEL);
+  }
+  if (near) outlined(isTouch ? '조치!' : '스페이스바!', S.p.x, S.p.y-92, 38, YEL);
+  const limit = s3 ? CFG.time.stage3 : CFG.time.stage1;
+  const remain = S.hz.filter(h => h.state === 'on').length;
+  const title = s3 ? '급한 위험부터 막으세요!' : '위험을 찾아 조치하세요';
+  topBar(s3 ? '3단계' : '1단계', title, limit - S.clock);
+  sideBox(s3 ? '발생 중' : '남은 위험', remain + '개');
+}
+
+function topBar(stage, msg, remain) {
+  ctx.fillStyle = INK; ctx.fillRect(0,0,W,100); stripes(0,100,W,10);
+  rr(20,18,130,64,10,YEL); text(stage, 85, 52, 36, INK);
+  text(msg, 640, 52, 44, '#fff', 'center', 860);
+  if (remain !== null) {
+    const r = Math.max(0, Math.ceil(remain));
+    text(r + '초', 1195, 52, 52, r <= 5 ? RED : YEL);
+  }
+}
+function sideBox(label, value) {
+  rr(12,128,142,130,12,INK,YEL,3); text(label,83,160,27,'#fff'); text(value,83,218,48,YEL);
+  rr(1126,128,142,130,12,INK,YEL,3); text('안전 점수',1197,160,27,'#fff'); text(S.score,1197,218,52,YEL);
+}
+
+/* 2단계 장면 */
+function drawMini() {
+  const m = S.m, mj = S.major, c = MAJORS[mj].color, T = m.anim, step = m.step;
+  ctx.fillStyle = '#343a43'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = '#4b525c'; ctx.fillRect(170,110,940,610);
+  ctx.fillStyle = '#2a2e35'; ctx.fillRect(170,540,940,180);
+  stripes(170,540,940,12);
+  rr(170,110,940,12,0,c);
+
+  // 안내 한 줄
+  const msg = m.done ? '절차 완료!' : step < 3 ? stepText(STEPS[mj][step].text) : '';
+  rr(200,140,880,86,16,INK,c,6); text(msg, 640, 185, 48, '#fff', 'center', 840);
+  for (let i=0;i<3;i++) {
+    circle(560+i*80, 260, 22, i < step ? GRN : i === step ? c : '#222', '#fff', 4);
+    text(i < step ? '✔' : i+1, 560+i*80, 262, 26, '#fff');
+  }
+
+  const px = 310, py = 470;
+  ctx.save(); ctx.translate(px,py); ctx.scale(1.9,1.9); ctx.translate(-px,-py);
+  manager(px, py, mj === 'elec' ? { gloves:'#e8433a', face:1 } : mj === 'mech' ? { gloves:'#2b6cb0', face:1 }
+    : { suit:'#e6e04a', gloves:'#2a8a57', mask:true, vest:false, face:1 });
+  ctx.restore();
+
+  if (mj === 'elec') {
+    const off = step >= 1;
+    rr(570,300,230,300,14,'#b7c0c9',INK,6); bolt(685,335,24);
+    rr(630,370,110,160,10,'#2b2f35',INK,4);
+    text('ON',600,395,28,INK); text('OFF',600,505,26,INK);
+    line([[685,450],[685, off ? 508 : 392]], '#888', 22);
+    rr(645, (off ? 508 : 392)-20, 80, 40, 10, off ? GRN : RED, INK, 4);
+    if (step >= 2) { // 잠금장치 + 꼬리표
+      circle(755,482,16,null,YEL,9); rr(735,488,40,34,6,RED,INK,4);
+      line([[755,522],[760,548]],'#fff',3); rr(720,548,86,44,6,'#fff',RED,4); text('작업중',763,571,22,RED);
+    }
+    if (step === 2 && m.holding || m.done) { // 검전기
+      line([[420,480],[560,430]], YEL, 18); line([[560,430],[628,438]], '#ccc', 8);
+      circle(470,462,12, m.done ? GRN : '#777', INK, 4);
+    }
+    // 전동기 (전원 상태)
+    rr(860,380,190,140,30,'#59707f',INK,5); circle(955,450,40,'#333',INK,5); bolt(955,450,26, off ? '#666' : YEL);
+    outlined(m.done ? '전기 없음 ✔' : off ? '전원 차단' : '통전 중 !', 955, 345, 34, off ? GRN : (Math.sin(T*9) > 0 ? YEL : '#fff'));
+  } else if (mj === 'mech') {
+    const spinning = m.spin > 0;
+    rr(560,320,440,240,20,'#66727e',INK,6);
+    S.mAngle = (S.mAngle || 0) + m.spin*0.16;
+    gear(690,440,70,S.mAngle,'#c9ced3'); gear(855,430,56,-S.mAngle*1.25,'#c9ced3');
+    if (!m.done) { const out = step === 2 && m.holding ? m.hold/CFG.time.hold : 0;
+      ctx.save(); ctx.translate(775 - out*40, 445 - out*110); ctx.rotate(0.6);
+      rr(-34,-20,68,40,8,'#c0392b',INK,4); ctx.restore(); }
+    if (step === 2 && m.holding) line([[430,500],[620,390],[760 - m.hold*60, 430 - m.hold*180]], YEL, 12);
+    if (step >= 2) { rr(936,480,46,38,6,RED,INK,4); circle(959,478,15,null,YEL,8); }
+    else { circle(959,500,26, step === 0 ? GRN : RED, INK, 5); }
+    rr(610,575,340,26,10,INK); rr(615,580,330*m.spin,16,7, spinning ? RED : GRN);
+    outlined(!spinning ? '완전히 정지 ✔' : m.stopping ? '아직 회전 중…' : '작동 중 !', 780, 635, 40, spinning ? YEL : GRN);
+  } else {
+    rr(450,490,330,44,10,'#8e9aa6',INK,5);
+    rr(590,470,70,84,8,'#6c7782',INK,4); line([[625,470],[625,430]],'#555',14);
+    ctx.save(); ctx.translate(625,420); ctx.rotate(step >= 2 ? Math.PI/2 : 0);
+    circle(0,0,42,null, step >= 2 ? GRN : RED, 12); line([[-42,0],[42,0]], step >= 2 ? GRN : RED, 8);
+    line([[0,-42],[0,42]], step >= 2 ? GRN : RED, 8); ctx.restore();
+    const strength = step >= 2 ? m.conc : 1;
+    for (let i=0;i<14;i++) { const k = (T*(step >= 2 ? 0.25 : 0.7) + i/14)%1;
+      circle(720 + Math.sin(i*7)*90*k + 40*k, 490 - k*170, 8+k*26, `rgba(170,240,80,${0.6*(1-k)*strength})`); }
+    if (step === 0) { // 측정기
+      rr(430,370,84,110,10,YEL,INK,5); rr(440,382,64,40,5,'#123');
+      if (m.holding) { rr(445,388,52*(m.hold/CFG.time.hold),28,3,RED); line([[514,420],[620,440],[715,475]], INK, 7); }
+    }
+    // 환풍기와 농도 게이지
+    circle(850,390,66,'#222',INK,6);
+    S.mAngle = (S.mAngle || 0) + m.fan*0.08;
+    for (let i=0;i<4;i++) { const a = S.mAngle + i*Math.PI/2; line([[850,390],[850+Math.cos(a)*50,390+Math.sin(a)*50]], '#cfd6dd', 20); }
+    circle(850,390,14,c,INK,4);
+    text('환기 세기', 850, 485, 30, '#fff');
+    for (let i=0;i<4;i++) rr(778+i*38, 520-i*6, 30, 26+i*6, 5, i < m.fan ? c : '#222', '#fff', 3);
+    if (step >= 1 || m.done) {
+      const gx = 990, gy = 300, gh = 300;
+      rr(gx,gy,70,gh,8,'#222','#fff',5);
+      rr(gx+6, gy+gh*(1-0.32), 58, gh*0.32-6, 4, 'rgba(46,204,113,.55)');
+      const lv = m.conc*(gh-12);
+      rr(gx+18, gy+gh-6-lv, 34, lv, 4, m.conc <= 0.32 ? GRN : RED);
+      text('가스 농도', gx+35, gy+gh+32, 28, '#fff');
+      if (step === 2) { rr(690,580,240,24,10,INK); rr(695,585,230*Math.min(1,m.green/2),14,6,GRN); text('유지', 650, 592, 30, '#fff'); }
+    } else text('농도 ?', 1020, 440, 34, '#fff');
+  }
+
+  // 꾹 누르기 게이지
+  if (step < 3 && STEPS[mj][step].kind === 'hold') {
+    const k = m.holding ? Math.min(1, m.hold/CFG.time.hold) : 0;
+    rr(440,650,400,40,18,INK,'#fff',4); if (k > 0) rr(446,656,388*k,28,13,YEL);
+    text('꾹 누르기', 640, 671, 26, k > 0.5 ? INK : '#fff');
+  }
+  if (m.msgT > 0) { rr(215,292,850,66,14,RED,INK,5); text(m.msg, 640, 326, 36, '#fff', 'center', 820); }
+  topBar('2단계', `${MAJORS[mj].name} · ${MAJORS[mj].sub}`, CFG.time.stage2 - S.clock);
+  sideBox('절차', `${Math.min(step,3)}/3`);
+}
+
+function drawTitle() {
+  floor(); ctx.fillStyle = 'rgba(10,10,10,.55)'; ctx.fillRect(0,0,W,H);
+  stripes(0,0,W,46); stripes(0,H-46,W,46);
+  rr(200,100,880,300,28,YEL,INK,10);
+  text('안전관리자 90초', 640, 210, 108, INK, 'center', 830);
+  text('울산과학대학교 융합안전공학과', 640, 330, 48, INK, 'center', 830);
+  const T = performance.now()/1000;
+  ctx.save(); ctx.translate(640,495); ctx.scale(1.7,1.7); manager(0,0,{ face:1 }); ctx.restore();
+  warnSign('spark', 430, 500 + Math.sin(T*5)*6); warnSign('leak', 850, 500 + Math.sin(T*5+2)*6);
+  rr(210,585,860,70,35,INK, Math.sin(T*5) > 0 ? YEL : '#fff', 5);
+  text(isTouch ? '방향 버튼: 이동 · 조치 버튼: 시작' : '방향키: 이동 · 스페이스바: 조치 / 시작', 640, 621, 36, '#fff', 'center', 820);
+}
+
+const CARD_X = [355, 640, 925];
+function drawSelect() {
+  floor(); ctx.fillStyle = 'rgba(10,10,10,.65)'; ctx.fillRect(0,0,W,H);
+  topBar('전공', '안전공학 + 전공 하나를 고르세요', CFG.time.select - (S.scene === 'select' ? S.t : 0));
+  MKEYS.forEach((k,i) => {
+    const mj = MAJORS[k], on = i === S.sel, x = CARD_X[i], y = on ? 220 : 245;
+    rr(x-128,y,256,360,22, on ? mj.color : '#2b2f36', on ? '#fff' : mj.color, on ? 10 : 6);
+    circle(x,y+120,78, INK, mj.color, 6);
+    if (k === 'elec') bolt(x, y+120, 58);
+    else if (k === 'mech') gear(x, y+120, 44, on ? S.t*2 : 0, mj.color);
+    else { poly([[x-16,y+70],[x+16,y+70],[x+16,y+105],[x+48,y+165],[x-48,y+165],[x-16,y+105]], '#fff', INK, 4);
+      poly([[x-31,y+135],[x+31,y+135],[x+45,y+162],[x-45,y+162]], mj.color); rr(x-22,y+62,44,12,4,'#fff',INK,3); }
+    text(mj.name, x, y+255, 72, '#fff');
+    text(mj.sub, x, y+320, 29, '#fff', 'center', 240);
+  });
+  text(isTouch ? '◀ ▶ 고르고 조치 (카드를 눌러도 됩니다)' : '← → 고르고 스페이스바', 640, 660, 38, YEL);
+}
+
+const BTN_X = [450, 830];
+function drawResult() {
+  floor(); ctx.fillStyle = 'rgba(10,10,10,.75)'; ctx.fillRect(0,0,W,H);
+  stripes(0,0,W,30);
+  const grade = CFG.grade.find(g => S.score >= g[1])[0];
+  const mj = MAJORS[S.major || 'elec'];
+  const comment = { S:'현장의 모든 위험이 당신 눈에 걸렸습니다!', A:'믿고 맡길 수 있는 관리자입니다.',
+    B:'조금만 더 빠르게! 가능성이 보입니다.', C:'급한 위험부터! 한 번 더 도전해 보세요.' }[grade];
+  text('안전 점수', 420, 100, 44, '#fff');
+  outlined(S.score + '점', 420, 215, 130, YEL);
+  circle(850,180,125, YEL, mj.color, 16); text(grade, 850, 188, 170, INK);
+  rr(290,345,700,100,50, mj.color, '#fff', 6); text(mj.title, 640, 397, 60, '#fff');
+  text(comment, 640, 515, 42, '#fff', 'center', 920);
+  ['다른 전공 해보기','처음부터'].forEach((label,i) => {
+    const on = i === S.btn;
+    rr(BTN_X[i]-175, 595, 350, 90, 18, on ? YEL : '#2b2f36', on ? '#fff' : YEL, on ? 8 : 4);
+    text(label, BTN_X[i], 642, 40, on ? INK : '#fff', 'center', 320);
+  });
+}
+
+function render() {
+  const k = cv.width / W;
+  ctx.setTransform(k,0,0,k,0,0);
+  ctx.fillStyle = '#000'; ctx.fillRect(0,0,W,H);
+  ctx.save();
+  if (S.shake > 0) ctx.translate(Math.sin(S.shake*90)*9, Math.cos(S.shake*70)*6);
+  const scene = S.scene === 'trans' ? S.next : S.scene;
+  if (scene === 'title') drawTitle();
+  else if (scene === 's1' || scene === 's3') drawField();
+  else if (scene === 'select') drawSelect();
+  else if (scene === 's2') drawMini();
+  else drawResult();
+  for (const o of S.pops) outlined(o.text, Math.max(380, Math.min(900, o.x)), Math.max(140, o.y - o.t*25), 40, o.color);
+  ctx.restore();
+  if (S.scene === 'trans') {
+    const c = (S.next === 's2') ? MAJORS[S.major].color : YEL;
+    ctx.fillStyle = INK; ctx.fillRect(0,0,W,H);
+    stripes(0,190,W,50); stripes(0,480,W,50);
+    ctx.fillStyle = c; ctx.fillRect(0,240,W,240);
+    text(S.transName, 640, 362, 86, INK, 'center', 920);
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, Math.max(0, (now - last)/1000)); last = now;
+  if (isPortrait()) pressed.length = 0;   // 세로 화면: 일시정지
+  else update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
