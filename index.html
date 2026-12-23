@@ -39,7 +39,7 @@
 'use strict';
 /* ================= 설정값 (여기만 고치면 됩니다) ================= */
 const CFG = {
-  time: { stage1:20, select:10, stage2:25, stage3:20, transition:1.1, hold:0.6 },
+  time: { howto:8, stage1:20, select:10, stage2:25, stage3:20, transition:1.1, hold:0.6 },
   score: { start:100, miss1:5, mistake2:3, fail2:10, accident3:8 },
   grade: [ ['S',90], ['A',75], ['B',60], ['C',0] ],
   speed: 340,                       // 이동 속도 (화면 기준 px/초)
@@ -188,7 +188,7 @@ addEventListener('touchstart', () => { if (!isTouch) { isTouch = true; resize();
 function go(scene) {
   setup(scene);
   S.scene = 'trans'; S.next = scene; S.t = 0; pressed.length = 0;
-  S.transName = { title:'안전관리자 90초', s1:'1단계 · 공통 안전', select:'전공 선택',
+  S.transName = { title:'안전관리자 90초', howto:'게임 방법', s1:'1단계 · 공통 안전', select:'복수전공 선택',
     s2: S.major && `2단계 · ${MAJORS[S.major].name} 안전`, s3:'3단계 · 종합 현장', result:'결과' }[scene];
 }
 function setup(scene) {
@@ -237,7 +237,8 @@ function update(dt) {
   S.shake = Math.max(0, S.shake - dt);
 
   if (S.scene === 'trans') { if (S.t >= CFG.time.transition) { S.scene = S.next; S.t = 0; } return; }
-  if (S.scene === 'title') { if (keys.includes('act')) go('s1'); return; }
+  if (S.scene === 'title') { if (keys.includes('act')) go('howto'); return; }
+  if (S.scene === 'howto') { if (keys.includes('act') || S.t >= CFG.time.howto) go('s1'); return; }
   if (S.scene === 's1' || S.scene === 's3') return updateField(dt, keys);
   if (S.scene === 'select') {
     for (const k of keys) {
@@ -737,7 +738,8 @@ function drawTitle() {
 const CARD_X = [355, 640, 925];
 function drawSelect() {
   floor(); ctx.fillStyle = 'rgba(10,10,10,.65)'; ctx.fillRect(0,0,W,H);
-  topBar('전공', '안전공학 + 전공 하나를 고르세요', CFG.time.select - (S.scene === 'select' ? S.t : 0));
+  topBar('전공', '복수전공 선택', CFG.time.select - (S.scene === 'select' ? S.t : 0));
+  outlined('안전공학 + 전공 하나를 고르세요', 640, 165, 40, YEL);
   MKEYS.forEach((k,i) => {
     const mj = MAJORS[k], on = i === S.sel, x = CARD_X[i], y = on ? 220 : 245;
     rr(x-128,y,256,360,22, on ? mj.color : '#2b2f36', on ? '#fff' : mj.color, on ? 10 : 6);
@@ -750,6 +752,31 @@ function drawSelect() {
     text(mj.sub, x, y+320, 29, '#fff', 'center', 240);
   });
   text(isTouch ? '◀ ▶ 고르고 조치 (카드를 눌러도 됩니다)' : '← → 고르고 스페이스바', 640, 660, 38, YEL);
+}
+
+function drawHowto() {
+  floor(); ctx.fillStyle = 'rgba(10,10,10,.75)'; ctx.fillRect(0,0,W,H);
+  topBar('방법', '게임 방법', null);
+  const T = performance.now()/1000;
+  [ ['이동', isTouch ? '방향 버튼' : '방향키'],
+    ['조치', isTouch ? '위험 옆에서 조치 버튼' : '위험 옆에서 스페이스바'],
+    ['꾹 누르기', '전공 미션에서 0.6초'] ].forEach(([head, body], i) => {
+    const x = CARD_X[i];
+    rr(x-135, 150, 270, 360, 22, '#2b2f36', YEL, 6);
+    text(head, x, 200, 48, YEL);
+    if (i === 0) for (const [dx,dy,c] of [[0,-58,'▲'],[-62,0,'◀'],[0,0,'▼'],[62,0,'▶']]) {
+      rr(x+dx-28, 335+dy-28, 56, 56, 10, INK, '#fff', 4); text(c, x+dx, 337+dy, 28, '#fff'); }
+    if (i === 1) { warnSign('oil', x, 262 + Math.sin(T*5)*5);
+      zoomed(x, 372, () => manager(x, 372, { face:1 })); }
+    if (i === 2) { const k = (T % 1.2)/0.9;
+      circle(x, 320, 62, k % 1 > 0.05 ? YEL : '#fff', INK, 7); text('조치', x, 322, 38, INK);
+      rr(x-90, 405, 180, 30, 14, INK, '#fff', 4); rr(x-85, 410, 170*Math.min(1,k), 20, 10, GRN); }
+    text(body, x, 470, 30, '#fff', 'center', 250);
+  });
+  text('위험 조치 → 복수전공 선택 → 전공 미션 → 종합 현장', 640, 560, 36, '#fff', 'center', 920);
+  const left = Math.max(1, Math.ceil(CFG.time.howto - (S.scene === 'howto' ? S.t : 0)));
+  rr(290, 610, 700, 70, 35, INK, Math.sin(T*5) > 0 ? YEL : '#fff', 5);
+  text(`${isTouch ? '조치 버튼' : '스페이스바'}: 바로 시작  (${left}초 뒤 자동 시작)`, 640, 646, 34, '#fff', 'center', 660);
 }
 
 const BTN_X = [450, 830];
@@ -780,6 +807,7 @@ function render() {
   if (S.shake > 0) ctx.translate(Math.sin(S.shake*90)*9, Math.cos(S.shake*70)*6);
   const scene = S.scene === 'trans' ? S.next : S.scene;
   if (scene === 'title') drawTitle();
+  else if (scene === 'howto') drawHowto();
   else if (scene === 's1' || scene === 's3') drawField();
   else if (scene === 'select') drawSelect();
   else if (scene === 's2') drawMini();
